@@ -1967,6 +1967,10 @@ struct Index {
   }
 
   private async runPicker(kind: string): Promise<void> {
+    const pending: FileSelectorResult | null = this.pendingFileResult;
+    if (pending === null) {
+      return;
+    }
     // `getUIContext()` 与 `getHostContext()` 都是**可抛/可空**的（§3.0-144）：
     // 面板到定时器之间隔着 200ms，页面理论上可能已经不在。取不到就按取消收尾，
     // 绝不能让网页侧永远停在"上传中"。
@@ -2020,9 +2024,16 @@ struct Index {
       this.toast('未能打开选择器：' + e.message);
       uris = [];
     }
+    // 选择或复制期间页面可能销毁，也可能有新的选择请求接管回调。
+    if (this.pendingFileResult !== pending) {
+      return;
+    }
     const local: string[] = [];
     for (let i = 0; i < uris.length; i++) {
-      const staged: string = this.stageUploadFile(ctx, uris[i], i);
+      const staged: string = await this.stageUploadFile(ctx, uris[i], i);
+      if (this.pendingFileResult !== pending) {
+        return;
+      }
       if (staged.length > 0) {
         local.push(staged);
       }
@@ -2040,23 +2051,23 @@ struct Index {
    * ArkWeb 的渲染进程按普通文件路径打开它们会失败 —— 表现就是"选完了却什么都没上传"。
    * 复制进 cacheDir 后路径落在应用沙箱内，渲染进程可直接读。
    */
-  private stageUploadFile(ctx: common.UIAbilityContext, uri: string, idx: number): string {
+  private async stageUploadFile(ctx: common.UIAbilityContext, uri: string, idx: number): Promise<string> {
     let src: fileIo.File | null = null;
     let dst: fileIo.File | null = null;
     try {
       const target: string = ctx.cacheDir + '/' + UPLOAD_CACHE_PREFIX +
         Date.now().toString() + '-' + idx.toString() + '-' + this.uploadFileName(uri, idx);
-      src = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
-      dst = fileIo.openSync(target,
+      src = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
+      dst = await fileIo.open(target,
         fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
       const buf: ArrayBuffer = new ArrayBuffer(64 * 1024);
       let pos: number = 0;
       let read: number = 0;
       do {
-        read = fileIo.readSync(src.fd, buf, { offset: pos });
+        read = await fileIo.read(src.fd, buf, { offset: pos });
         if (read > 0) {
           // 写侧不传 offset：由目标 fd 的当前位置顺序追加（与 PrismAgent 的导入链路同款写法）
-          fileIo.writeSync(dst.fd, buf, { length: read });
+          await fileIo.write(dst.fd, buf, { length: read });
           pos = pos + read;
         }
       } while (read > 0);
@@ -2068,13 +2079,13 @@ struct Index {
     } finally {
       if (src !== null) {
         try {
-          fileIo.closeSync(src);
+          await fileIo.close(src);
         } catch (ignore) {
         }
       }
       if (dst !== null) {
         try {
-          fileIo.closeSync(dst);
+          await fileIo.close(dst);
         } catch (ignore) {
         }
       }
